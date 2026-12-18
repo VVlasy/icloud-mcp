@@ -2,12 +2,12 @@
 
 ## Threat model
 
-iCloud MCP is a **single-owner** server. One deployment serves one iCloud account and holds that account's app-specific password in its environment. It is reached from the internet over HTTPS by MCP clients such as Claude, and every client has to be approved by the owner with a separate owner password. An optional helper on the owner's Mac reaches Reminders, Notes and iCloud Drive over a private, certificate-pinned channel.
+iCloud MCP is a **single-owner** server. One deployment serves one iCloud account and holds that account's app-specific password in its environment. It is reached from the internet over HTTPS by MCP clients such as Claude, and every client has to be approved by the owner with a separate owner password, or by the owner signing in at an OpenID Connect provider they configured (`OIDC_*`). An optional helper on the owner's Mac reaches Reminders, Notes and iCloud Drive over a private, certificate-pinned channel.
 
 The contents it handles (email, calendar events, contacts, notes, files) can be written by anyone who can send the owner an email or an invitation. That makes it a prompt-injection target. The project's position is that **a model following injected text is expected, and the configured gates are what must hold.**
 
 - **In scope:**
-  - Bypassing OAuth or the owner password, or getting a client authorised without the owner's approval.
+  - Bypassing OAuth, the owner password or the identity-provider sign-in, or getting a client authorised without the owner's approval.
   - Getting mail out without approval while `SEND_REQUIRES_APPROVAL=true`.
   - Getting invitations out while `ALLOW_CALENDAR_INVITES=false`.
   - Getting any write through while `READ_ONLY=true`.

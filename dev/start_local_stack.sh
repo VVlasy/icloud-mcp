@@ -7,7 +7,11 @@ rm -rf $D; mkdir -p $D/run $D/mail $D/collections
 id vmail >/dev/null 2>&1 || useradd -r -M vmail
 chown -R vmail:vmail $D/mail
 echo "test:testpass" > $D/users
-dovecot -c "$HERE/dovecot.conf" >/dev/null 2>&1 </dev/null
+# Dovecot 2.4 reads a different configuration language than 2.3: one file for each.
+case "$(dovecot --version)" in 2.[0-3].*) CONF="$HERE/dovecot.conf" ;; *) CONF="$HERE/dovecot-2.4.conf" ;; esac
+if ! dovecot -c "$CONF" >$D/dovecot-start.log 2>&1 </dev/null; then
+  echo "Dovecot $(dovecot --version) did not start with $CONF:"; cat $D/dovecot-start.log; exit 1
+fi
 setsid nohup python "$HERE/smtp_sink.py" >$D/smtp.log 2>&1 </dev/null &
 setsid nohup python -m radicale --config "$HERE/radicale.conf" >$D/radicale.log 2>&1 </dev/null &
 sleep 3

@@ -335,7 +335,7 @@ def create_server(s: Settings) -> tuple[MCPServer, OwnerOAuthProvider | None]:
     _pause_file = None if s.local_mode else os.path.join(s.data_dir, "paused")
     if _executor is None or _executor._max_workers != s.tool_workers:
         _executor = ThreadPoolExecutor(max_workers=s.tool_workers, thread_name_prefix="icloud-tool")
-    _error_secrets = (s.app_password, s.owner_password, s.bridge_token)
+    _error_secrets = (s.app_password, s.owner_password, s.bridge_token, s.oidc_client_secret)
     _error_ids = (s.username, s.email_address, s.imap_username, s.smtp_username, s.caldav_username, s.carddav_username)
     if s.local_mode:
         mcp = MCPServer("iCloud", instructions=build_instructions(s))
@@ -1789,7 +1789,7 @@ def _register_tools(mcp: MCPServer, s: Settings, provider: OwnerOAuthProvider | 
                 "timezone": str(n.tzinfo)}
 
     def health_report() -> dict[str, Any]:
-        secrets = (s.app_password, s.owner_password, s.bridge_token, s.username, s.email_address,
+        secrets = (s.app_password, s.owner_password, s.bridge_token, s.oidc_client_secret, s.username, s.email_address,
                    s.imap_username, s.smtp_username, s.caldav_username, s.carddav_username)
         before = {area: view() for area, view in pools.items()}          # read first: the checks below warm things up
         results = {area: _timed(check, secrets) for area, check in health.items()}

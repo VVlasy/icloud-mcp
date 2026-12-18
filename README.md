@@ -245,7 +245,7 @@ For the bundled Cloudflare Tunnel: create a tunnel, point its public hostname (t
 
 **4. Connect your client**
 
-Add `https://<your-host>/mcp` as a remote MCP server. Your server then shows an approval page: enter the owner password.
+Add `https://<your-host>/mcp` as a remote MCP server. Your server then shows an approval page: enter the owner password (or sign in at your own identity provider, see [below](#sign-in-with-your-identity-provider)).
 
 - **Claude:** Settings → Connectors → Add custom connector.
 - **ChatGPT:** Settings → Apps & Connectors → Advanced → turn on developer mode, then create a connector with OAuth (needs a plan with developer mode).
@@ -261,6 +261,16 @@ In a new chat, ask *"Check my iCloud connection."* Your AI runs `icloud_check_he
 ### Approving outgoing mail
 
 With the default `SEND_REQUIRES_APPROVAL=true`, `mail_send_message`, `mail_reply_to_message` and `mail_forward_message` return `queued_for_owner_approval` and nothing leaves. Open `https://<your-host>/outbox` (bookmark it, and only type the password there, never on a link an agent gives you), enter the owner password, review the exact recipients and text, then approve or discard. Queued messages expire after `OUTBOX_TTL_SECONDS` (24 hours by default) and are released at most once.
+
+### Sign in with your identity provider
+
+If you run an OpenID Connect provider (authentik, Keycloak, Authelia, Entra ID, Google...), the approval page can send you there instead of asking for the owner password:
+
+1. At the provider, create an OAuth2/OpenID client for this server with the redirect URI `https://<your-host>/login/sso/callback`. A public client (PKCE, no secret) is enough; a confidential one works too. Give it a signing key, so that ID tokens are signed with the provider's key (`RS256` and similar) rather than with the client secret.
+2. Set `OIDC_ISSUER` (the issuer URL exactly as the provider publishes it), `OIDC_CLIENT_ID`, and `OIDC_OWNER`: your value of the claim named by `OIDC_OWNER_CLAIM` (default `sub`; `email` and `preferred_username` are common). Add `OIDC_CLIENT_SECRET` for a confidential client and `OIDC_NAME` for the button's label.
+3. Restart. The approval page now shows **Approve with <name>**.
+
+Only the account named in `OIDC_OWNER` is let in; anyone else who can sign in at that provider is refused, and so is an unverified email address when the claim is `email`. While `OIDC_ISSUER` is set the owner password no longer approves a client: it still opens `/outbox` and is still required to start the server. Clients that are already connected stay connected. Nothing changes for the clients themselves, because this server remains their authorization server.
 
 ## Security
 
@@ -572,6 +582,8 @@ Everything is an environment variable. [`.env.example`](https://github.com/epine
 | `ADMIN_PORT` | off | Loopback-only admin API for the menu bar app (its token is `admin-token` in `DATA_DIR`) |
 | `OAUTH_ALLOWED_REDIRECT_HOSTS` | `claude.ai,claude.com,chatgpt.com,chat.openai.com,localhost,127.0.0.1` | Where sign-in may return a client: Claude, ChatGPT, and local clients such as Codex. Every sign-in still needs the owner password |
 | `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL` | 3600, 30 days | Token lifetimes (refresh tokens rotate) |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_OWNER` | off | Approve clients by signing in at your identity provider instead of typing the owner password: see [Sign in with your identity provider](#sign-in-with-your-identity-provider). All three or none |
+| `OIDC_CLIENT_SECRET`, `OIDC_OWNER_CLAIM`, `OIDC_NAME` | empty, `sub`, empty | The client's secret (empty = public client, PKCE only); the ID token claim compared with `OIDC_OWNER`; the provider's name on the button |
 | `LOG_LEVEL` | INFO | |
 
 </details>

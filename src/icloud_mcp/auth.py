@@ -1,7 +1,8 @@
 """Single-owner OAuth 2.1 authorization server for the MCP endpoint.
 
 Remote MCP clients (Claude custom connectors, ChatGPT, Codex) speak OAuth (with dynamic client registration + PKCE). This
-provider lets exactly one person -- whoever knows MCP_OWNER_PASSWORD -- authorize a client.
+provider lets exactly one person authorize a client: whoever knows MCP_OWNER_PASSWORD or, when OIDC_ISSUER is set, whoever
+signs in at that identity provider as OIDC_OWNER (see oidc.py; the password is then not accepted on the consent page).
 The iCloud app-specific password never leaves the server; clients only ever hold
 short-lived bearer tokens for *this* server, which you can revoke by deleting
 ``$DATA_DIR/oauth_state.json``.
@@ -36,6 +37,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from .config import Settings
+from .oidc import CALLBACK_PATH, COOKIE, OidcError, OidcSignIn
 
 log = logging.getLogger(__name__)
 
@@ -394,15 +396,19 @@ button{{padding:.7rem 1.2rem;font-size:1rem;border-radius:8px;border:0;cursor:po
 <h1>Authorize access to your iCloud</h1>
 <p><b>{client}</b> is requesting read and write access to your iCloud Mail and Calendar through this server.</p>
 <p class="muted">After you approve, it is sent back to <b>{redirect}</b> (client id {cid}). Approve only if you started this
-connection yourself a moment ago; anyone can ask for this page, and the password is what decides.</p>
+connection yourself a moment ago; anyone can ask for this page, and {decides} is what decides.</p>
 {error}
 <form method="post" action="/login">
 <input type="hidden" name="p" value="{pid}">
-<label for="pw">Owner password</label>
-<input id="pw" type="password" name="password" autocomplete="current-password" autofocus required>
-<button class="ok" name="action" value="approve" type="submit">Approve</button>
+{fields}
 <button class="no" name="action" value="deny" type="submit" formnovalidate>Deny</button>
 </form></main></body></html>"""
+
+_PASSWORD_FIELDS = """<label for="pw">Owner password</label>
+<input id="pw" type="password" name="password" autocomplete="current-password" autofocus required>
+<button class="ok" name="action" value="approve" type="submit">Approve</button>"""
+_SSO_FIELDS = """<input type="hidden" name="t" value="{token}">
+<button class="ok" name="action" value="sso" type="submit" autofocus>Approve with {name}</button>"""
 
 _HEADERS = {
     "Cache-Control": "no-store",
@@ -412,20 +418,58 @@ _HEADERS = {
 }
 
 
+def _expired(message: str = "This authorization request has expired. Return to the app and try connecting again.") -> Response:
+    return HTMLResponse(f"<p>{html.escape(message)}</p>", status_code=400, headers=_HEADERS)
+
+
 def _page(provider: OwnerOAuthProvider, pid: str, error: str = "", status: int = 200) -> Response:
     pend = provider.pending.get(pid)
     if not pend or pend["expires_at"] < time.time():
-        return HTMLResponse("<p>This authorization request has expired. Return to the app and try connecting again.</p>",
-                            status_code=400, headers=_HEADERS)
+        return _expired()
     name = pend.get("client_name") or "An application"
     redirect = urlsplit(str(pend["params"].redirect_uri)).hostname or "?"
+    token = ""
+    if provider.s.oidc_enabled:
+        # No password is typed here, so the button itself must be unforgeable: another site could otherwise post this form
+        # from the owner's browser and ride on a session the owner already has at the provider. The page carries a random
+        # value that is also set as a cookie; only a page this server rendered for this browser has both.
+        token = secrets.token_urlsafe(32)
+        sso_name = provider.s.oidc_name or "single sign-on"
+        fields = _SSO_FIELDS.format(name=html.escape(sso_name), token=token)
+        decides = f"your sign-in with {html.escape(sso_name)}"
+    else:
+        fields, decides = _PASSWORD_FIELDS, "the password"
     body = _PAGE.format(client=html.escape(name), pid=html.escape(pid), redirect=html.escape(redirect),
-                        cid=html.escape(OwnerOAuthProvider._cid(pend.get("client_id"))),
+                        cid=html.escape(OwnerOAuthProvider._cid(pend.get("client_id"))), fields=fields, decides=decides,
                         error=f'<p class="err">{html.escape(error)}</p>' if error else "")
-    return HTMLResponse(body, status_code=status, headers=_HEADERS)
+    resp = HTMLResponse(body, status_code=status, headers=_HEADERS)
+    if token:
+        resp.headers.append("Set-Cookie", f"{consent_cookie(provider.s)}={token}; Max-Age={_PENDING_TTL}; {_consent_attrs(provider.s)}")
+    return resp
+
+
+def consent_cookie(settings: Settings) -> str:
+    """Name of the cookie that pairs with the consent page's hidden value. The __Host- prefix (https only) stops another
+    host under the same domain from planting it."""
+    return ("__Host-" if settings.public_url.startswith("https://") else "") + "icloud_mcp_consent"
+
+
+def _consent_attrs(settings: Settings) -> str:
+    return "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if settings.public_url.startswith("https://") else "")
+
+
+def _own_form(request: Request, form: Any, settings: Settings) -> bool:
+    """True when the form was posted by a consent page this server rendered for this browser."""
+    if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+        return False
+    sent, kept = str(form.get("t", "")), request.cookies.get(consent_cookie(settings), "")
+    return bool(sent) and hmac.compare_digest(sent.encode(), kept.encode())
 
 
 def register_routes(mcp: Any, provider: OwnerOAuthProvider, settings: Settings) -> None:
+    sso = OidcSignIn(settings) if settings.oidc_enabled else None
+    cookie_attrs = f"Path={CALLBACK_PATH}; HttpOnly; SameSite=Lax" + ("; Secure" if settings.public_url.startswith("https://") else "")
+
     @mcp.custom_route("/login", methods=["GET"])
     async def login_get(request: Request) -> Response:
         return _page(provider, request.query_params.get("p", ""))
@@ -440,6 +484,22 @@ def register_routes(mcp: Any, provider: OwnerOAuthProvider, settings: Settings) 
             return RedirectResponse(url, status_code=302, headers=_HEADERS) if url else _page(provider, pid)
         if not provider.login_allowed():
             return _page(provider, pid, "Too many failed attempts. Try again in 15 minutes.", 429)
+        if sso:
+            # With an identity provider set, the owner password no longer approves a client: one way in, not two.
+            pend = provider.pending.get(pid)
+            if not pend or pend["expires_at"] < time.time():
+                return _page(provider, pid)
+            if not _own_form(request, form, settings):
+                log.warning("Consent form refused: it was not posted from this server's own page in this browser")
+                return _page(provider, pid, "Open this page again from the app you are connecting and press the button here.", 403)
+            try:
+                url, browser = await sso.begin(pid)
+            except OidcError as e:
+                return _page(provider, pid, str(e), 502)
+            resp = RedirectResponse(url, status_code=303, headers=_HEADERS)
+            resp.headers.append("Set-Cookie", f"{COOKIE}={browser}; Max-Age=600; {cookie_attrs}")
+            resp.headers.append("Set-Cookie", f"{consent_cookie(settings)}=; Max-Age=0; {_consent_attrs(settings)}")   # one press per page
+            return resp
         supplied = str(form.get("password", ""))
         if not hmac.compare_digest(supplied.encode(), settings.owner_password.encode()):
             provider.record_failure()
@@ -449,3 +509,40 @@ def register_routes(mcp: Any, provider: OwnerOAuthProvider, settings: Settings) 
         if not url:
             return _page(provider, pid)
         return RedirectResponse(url, status_code=302, headers=_HEADERS)
+
+    if not sso:
+        return
+
+    @mcp.custom_route(CALLBACK_PATH, methods=["GET"])
+    async def sso_callback(request: Request) -> Response:
+        """The identity provider sends the owner's browser back here. Nothing in the URL is trusted beyond finding the
+        sign-in it belongs to: the ID token is fetched and verified by this server (oidc.py)."""
+        q = request.query_params
+        state, cookie = q.get("state", ""), request.cookies.get(COOKIE, "")
+
+        def back(resp: Response) -> Response:       # every answer from here also removes the one-time browser cookie
+            resp.headers.append("Set-Cookie", f"{COOKIE}=; Max-Age=0; {cookie_attrs}")
+            return resp
+
+        if not provider.login_allowed():
+            return back(_expired("Too many failed attempts. Try again in 15 minutes."))
+        if q.get("error") or not q.get("code"):
+            # Cancelled or refused at the provider: the request is still pending, so the owner can try again from its page.
+            pid = sso.pid_for(state, cookie)
+            log.warning("oidc: the provider returned no code (%s)", (q.get("error") or "no code")[:40])
+            return back(_page(provider, pid, "Sign-in was not completed. You can try again.", 400) if pid else _expired())
+        try:
+            pid, claims = await sso.finish(state, q["code"], cookie)
+        except OidcError as e:
+            return back(_expired(str(e)))
+        if not sso.is_owner(claims):
+            provider.record_failure()
+            log.warning("Sign-in refused: the account that signed in is not OIDC_OWNER (claim %s)", settings.oidc_owner_claim)
+            provider.deny(pid)
+            return back(HTMLResponse("<p>This account is not the owner of this server. Nothing was approved.</p>",
+                                     status_code=403, headers=_HEADERS))
+        url = provider.approve(pid)
+        if not url:
+            return back(_expired())
+        log.info("oauth: owner approved a client by signing in with the identity provider")
+        return back(RedirectResponse(url, status_code=302, headers=_HEADERS))
