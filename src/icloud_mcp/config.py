@@ -181,6 +181,12 @@ class Settings:
     shortcuts_allow: tuple[str, ...] = ()   # SHORTCUTS_ALLOW: exact Shortcut names the assistant may run (the Mac keeps its own list too)
     admin_port: int = 0           # ADMIN_PORT: loopback-only admin API for the menu bar app (0 = off); never the tunnelled port
     overrides_active: tuple[str, ...] = ()  # which OVERRIDABLE settings come from DATA_DIR/overrides.json (names only)
+    oidc_issuer: str = ""          # OIDC_ISSUER: identity provider the owner signs in with on the consent page ('' = owner password)
+    oidc_client_id: str = ""       # OIDC_CLIENT_ID: this server's client at that provider
+    oidc_client_secret: str = ""   # OIDC_CLIENT_SECRET: its secret ('' = a public client: PKCE only)
+    oidc_owner: tuple[str, ...] = ()   # OIDC_OWNER: value(s) of the owner claim that are the owner; nobody else gets in
+    oidc_owner_claim: str = "sub"  # OIDC_OWNER_CLAIM: ID token claim compared with OIDC_OWNER
+    oidc_name: str = ""            # OIDC_NAME: what the consent page calls the provider ("Approve with <name>")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -279,6 +285,12 @@ class Settings:
             shortcuts_allow=tuple(n.strip() for n in _str("SHORTCUTS_ALLOW").split(";" if ";" in _str("SHORTCUTS_ALLOW") else ",") if n.strip()),
             admin_port=max(0, _int("ADMIN_PORT", 0)),
             overrides_active=tuple(OVERRIDABLE[k] for k in sorted(overrides)),
+            oidc_issuer=_str("OIDC_ISSUER"),
+            oidc_client_id=_str("OIDC_CLIENT_ID"),
+            oidc_client_secret=_str("OIDC_CLIENT_SECRET"),
+            oidc_owner=tuple(_list("OIDC_OWNER")),
+            oidc_owner_claim=_str("OIDC_OWNER_CLAIM", "sub"),
+            oidc_name=_str("OIDC_NAME"),
         )
 
     # ------------------------------------------------------------------
@@ -296,6 +308,29 @@ class Settings:
     @property
     def public_host(self) -> str:
         return urlparse(self.public_url).netloc
+
+    @property
+    def oidc_enabled(self) -> bool:
+        """The owner approves clients by signing in at an identity provider instead of typing the owner password."""
+        return bool(self.oidc_issuer) and not self.local_mode
+
+    def _validate_oidc(self) -> None:
+        """All of OIDC_* or none: a half-set sign-in must stop the server, not fall back to something the owner did not choose."""
+        if not (self.oidc_issuer or self.oidc_client_id or self.oidc_client_secret or self.oidc_owner):
+            return
+        issuer = urlparse(self.oidc_issuer)
+        if not (issuer.scheme == "https" and issuer.hostname) and not (
+                issuer.scheme == "http" and issuer.hostname in ("localhost", "127.0.0.1")):
+            raise SystemExit("OIDC_ISSUER must be the https:// issuer URL of your identity provider.")
+        if issuer.query or issuer.fragment:
+            raise SystemExit("OIDC_ISSUER must be the issuer URL alone, without ? or #.")
+        if not self.oidc_client_id:
+            raise SystemExit("OIDC_CLIENT_ID is required with OIDC_ISSUER: the client you created for this server at the provider.")
+        if not self.oidc_owner:
+            raise SystemExit("OIDC_OWNER is required with OIDC_ISSUER: the value of the claim OIDC_OWNER_CLAIM "
+                             f"('{self.oidc_owner_claim}') that is you. Without it anyone with an account there could approve a client.")
+        if not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,64}", self.oidc_owner_claim):
+            raise SystemExit("OIDC_OWNER_CLAIM must be the name of one ID token claim, such as sub, email or preferred_username.")
 
     def validate_for_mail_calendar(self) -> None:
         missing = [n for n, v in (("ICLOUD_USERNAME", self.username), ("ICLOUD_APP_PASSWORD", self.app_password)) if not v]
@@ -360,4 +395,5 @@ class Settings:
             raise SystemExit("MCP_OWNER_PASSWORD must be set and at least 12 characters long.")
         if self.admin_port and self.admin_port in (self.port, self.bridge_port):
             raise SystemExit("ADMIN_PORT must differ from MCP_PORT and BRIDGE_PORT: the admin API is never served on another port.")
+        self._validate_oidc()
         self._validate_bridge_and_areas()

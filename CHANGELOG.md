@@ -3,6 +3,22 @@
 What changed in each release, newest first. The GitHub release notes carry the full detail and the upgrade steps.
 Update the Mac helper before the server whenever its version changes.
 
+## 0.19.0
+
+- **Approve clients by signing in at your identity provider instead of typing the owner password.** With `OIDC_ISSUER`,
+  `OIDC_CLIENT_ID` and `OIDC_OWNER` set, the consent page shows one button, "Approve with <OIDC_NAME>", and sends the browser
+  to the provider (OpenID Connect authorization code flow with PKCE, state and nonce; any provider with discovery works:
+  authentik, Keycloak, Authelia, Entra ID, Google...). The request is approved only when the ID token that comes back is
+  validly signed by the provider, was issued to this server and for this sign-in, and its `OIDC_OWNER_CLAIM` (default `sub`)
+  is one of `OIDC_OWNER`. Anyone else with an account there is refused, and refusals count towards the same lockout as wrong
+  passwords. A sign-in can only be finished by the browser that started it.
+- **One way in, not two.** While `OIDC_ISSUER` is set, the owner password no longer approves a client on the consent page. It
+  is still required to start the server and still opens `/outbox`. Clients that are already connected stay connected, and
+  nothing changes for MCP clients: this server remains their authorization server (registration, tokens and refresh as before).
+- Register `<MCP_PUBLIC_URL>/login/sso/callback` as the redirect URI at the provider. `OIDC_CLIENT_SECRET` is optional (leave
+  it out for a public client). ID tokens must be signed with the provider's key (RS/PS/ES/EdDSA); `HS256` and `none` are
+  refused. A half-set `OIDC_*` stops the server at start instead of falling back to the password.
+
 ## 0.18.0
 
 - **Agents can attach a file that sits in another message, without reading it.** `mail_create_upload_url` with `from_folder`,
